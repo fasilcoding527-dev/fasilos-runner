@@ -99,21 +99,81 @@ def feed(raw):  # returns (marker exit codes found); shows the rest
 def tail(txt):
     txt = scrub('\n'.join(l.split('\r')[-1] for l in txt.replace('\r\n', '\n').split('\n'))).strip('\n')
     return txt[-4000:], len(txt) > 4000
-def netprobe():  # Phase G: one short speed check (3 TCP connects to 1.1.1.1:443 = ping, one 1 MB download = speed). Runs only when the owner clicks.
-    out = {'ping': None, 'down': None, 'bytes': 0, 'ms': 0}; t = []
-    for _ in range(3):
-        try: a = time.time(); socket.create_connection(('1.1.1.1', 443), 2).close(); t.append((time.time() - a) * 1000)
-        except OSError: pass
-    if t: out['ping'] = round(sum(t) / len(t), 1)
-    try:
-        a = time.time(); n = 0; r = urllib.request.urlopen(urllib.request.Request('https://speed.cloudflare.com/__down?bytes=1000000', headers={'User-Agent': 'fasilos-net'}), timeout=4)
-        while time.time() - a < 4:
-            c = r.read(65536)
-            if not c: break
-            n += len(c)
-        dt = time.time() - a; out['bytes'] = n; out['ms'] = round(dt * 1000)
-        if n and dt > 0: out['down'] = round(n * 8 / dt / 1e6, 2)
+def netprobe(mode='quick', cancel=None):  # Phase 10: real speed test against speed.cloudflare.com (env FASIL_SPEED_URL overrides, used by tests). Runs only when the owner clicks.
+    import threading, http.client, statistics, re, urllib.parse
+    base = os.environ.get('FASIL_SPEED_URL') or 'https://speed.cloudflare.com'; u = urllib.parse.urlsplit(base); full = (mode == 'full')
+    P = dict(warm=2.0, win=6, dcap=150e6, ucap=60e6) if full else dict(warm=1.0, win=2, dcap=40e6, ucap=15e6)
+    stop = cancel or threading.Event(); out = {'mode': 'full' if full else 'quick', 'ping': None, 'jit': None, 'down': None, 'dpk': None, 'up': None, 'upk': None, 'bytes': 0, 'ms': 0, 'srv': '', 'at': int(time.time())}; t0 = time.time()
+    def conn():
+        if u.scheme == 'https': return http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=6)
+        return http.client.HTTPConnection(u.hostname, u.port or 80, timeout=6)
+    H = {'User-Agent': 'fasilos-net'}
+    try:  # 1. latency: one warm-up + 8 small requests on one connection (median + jitter)
+        c = conn(); ts = []
+        for i in range(9):
+            if stop.is_set(): break
+            a = time.time(); c.request('GET', '/__down?bytes=0', headers=H); r = c.getresponse(); r.read(); dt = (time.time() - a) * 1000
+            if i == 0:
+                colo = r.getheader('cf-meta-colo') or ''; city = r.getheader('cf-meta-city') or ''
+                out['srv'] = re.sub(r'[^A-Za-z0-9 ,.-]', '', (city + (' (' + colo + ')' if colo else '')) or u.hostname)[:40]
+            else: ts.append(dt)
+        c.close()
+        if ts: out['ping'] = round(statistics.median(ts), 1); out['jit'] = round(sum(abs(ts[i] - ts[i - 1]) for i in range(1, len(ts))) / max(1, len(ts) - 1), 1)
     except Exception: pass
+    if out['ping'] is None and not stop.is_set():  # fall back to TCP connect time
+        t = []
+        for _ in range(3):
+            try: a = time.time(); socket.create_connection((u.hostname, u.port or (443 if u.scheme == 'https' else 80)), 2).close(); t.append((time.time() - a) * 1000)
+            except OSError: pass
+        if t: out['ping'] = round(statistics.median(t), 1)
+    def phase(worker, nthreads, cap):  # returns (median Mbps over 1 s windows, peak Mbps, total bytes)
+        ev = []; lk = threading.Lock(); tot = [0]; end = time.time() + P['warm'] + P['win']; st = time.time(); off = st + P['warm']
+        def add(n):
+            with lk: ev.append((time.time(), n)); tot[0] += n
+        def th():
+            try: worker(add, lambda: stop.is_set() or time.time() >= end or tot[0] >= cap)
+            except Exception: pass
+        ts = [threading.Thread(target=th, daemon=True) for _ in range(nthreads)]
+        for t in ts: t.start()
+        while time.time() < end + 0.3 and not stop.is_set():
+            time.sleep(0.1)
+            if tot[0] >= cap: break
+            if not any(x.is_alive() for x in ts): break
+            if full and time.time() > off + 3:  # slow link: enough information after 3 counted seconds
+                b = sum(n for (tm, n) in ev if off <= tm <= off + 3)
+                if b * 8 / 3 / 1e6 < 2: break
+        stop_t = time.time(); end = 0  # tells the workers to leave
+        for t in ts: t.join(2)
+        ws = []; lim = min(stop_t, off + P['win'])
+        k = 0
+        while off + (k + 1) <= lim + 0.05 and k < P['win']:
+            ws.append(sum(n for (tm, n) in ev if off + k <= tm < off + k + 1) * 8 / 1e6); k += 1
+        if not ws and lim > off + 0.4: ws.append(sum(n for (tm, n) in ev if off <= tm <= lim) * 8 / 1e6 / (lim - off))
+        if not ws or not tot[0]: return None, None, tot[0]
+        return round(statistics.median(ws), 2), round(max(ws), 2), tot[0]
+    def dl(add, done):  # 2. download: parallel streams
+        c = conn()
+        while not done():
+            c.request('GET', '/__down?bytes=25000000', headers=H); r = c.getresponse()
+            while not done():
+                b = r.read(65536)
+                if not b: break
+                add(len(b))
+            if not r.isclosed(): c.close(); c = conn()
+        c.close()
+    blk = b'0' * 131072
+    def ul(add, done):  # 3. upload: parallel keep-alive POSTs, counted when the server answered
+        c = conn()
+        while not done():
+            c.request('POST', '/__up', body=blk, headers=dict(H, **{'Content-Type': 'application/octet-stream'})); r = c.getresponse(); r.read(); add(len(blk))
+        c.close()
+    if not stop.is_set():
+        try: out['down'], out['dpk'], n1 = phase(dl, 4, P['dcap']); out['bytes'] += n1
+        except Exception: pass
+    if not stop.is_set():
+        try: out['up'], out['upk'], n2 = phase(ul, 3, P['ucap']); out['bytes'] += n2
+        except Exception: pass
+    out['ms'] = round((time.time() - t0) * 1000); out['cancelled'] = bool(stop.is_set())
     return out
 def ev(o):
     try: S.sendall(frame(json.dumps(o).encode(), 1))
@@ -208,7 +268,7 @@ def run():
             elif op == 1:
                 try: m = json.loads(d)
                 except ValueError: continue
-                if m.get('net'): r = netprobe(); r = dict({'net': str(m['net'])[:20]}, **r); S.sendall(frame(json.dumps(r).encode(), 1)); continue
+                if m.get('net'): r = netprobe('full' if m.get('mode') == 'full' else 'quick'); r = dict({'net': str(m['net'])[:20]}, **r); S.sendall(frame(json.dumps(r).encode(), 1)); continue
                 c = m.get('ctl')
                 if c == 'stop' or (c == 'finish' and not AI): stop = 'owner'
                 elif AI and c == 'finish': fin = {'status': m.get('status') if m.get('status') in ('ok', 'failed') else 'ok', 'note': str(m.get('note') or '')[:300]}
