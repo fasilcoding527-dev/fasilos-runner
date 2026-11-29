@@ -1,0 +1,21 @@
+name: fasilos-rustdesk
+on:
+  workflow_dispatch:
+    inputs:
+      sid:
+        required: true
+permissions:
+  contents: read
+jobs:
+  pc:
+    runs-on: windows-2022
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        env:
+          FASIL_URL: ${{ secrets.FASIL_URL }}
+          FASIL_KEY: ${{ secrets.FASIL_KEY }}
+          FASIL_SID: ${{ inputs.sid }}
+          GH_TOKEN: ${{ github.token }}
+        run: ./fasilos/rustdesk.ps1
