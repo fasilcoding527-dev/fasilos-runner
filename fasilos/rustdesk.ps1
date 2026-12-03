@@ -108,8 +108,8 @@ try {
   powercfg /change standby-timeout-ac 0; powercfg /change monitor-timeout-ac 0; powercfg /change hibernate-timeout-ac 0
   New-Item -ItemType Directory -Force $outDir | Out-Null; icacls $outDir /grant 'Everyone:(OI)(CI)M' | Out-Null
   $files = @{}; foreach ($n in 'RustDesk.toml', 'RustDesk2.toml') { $f = Join-Path $cfg $n; if (Test-Path $f) { $files[$n] = [Convert]::ToBase64String([IO.File]::ReadAllBytes($f)) } }
-  # end = chosen length from job start, never above 5 h 50 min
-  $end = $jobStart.AddMinutes([Math]::Min([int]$c.mins, 350))
+  # end = chosen length from job start, never above 5 h 58 min (GitHub ends a job at 6 h)
+  $end = $jobStart.AddMinutes([Math]::Min([int]$c.mins, 358))
   $step = 'reporting ready'
   $r = Call @{ op = 'ready'; id = $id; files = $files; left = [int]($end - (Get-Date)).TotalSeconds }
   if ($r.stop) { exit 0 }
