@@ -215,6 +215,7 @@ def gpr_push(st, L, lines):
     for p in up: M[p] = list(L[p])
     for p in rm: M.pop(p, None)
     rc, wt = gg('rev-parse', c + ':workspace'); st['commit'] = c; st['tree'] = wt.strip() if rc == 0 else None
+    st['n'] = int(st.get('n') or 0) + 1
     lines.append('pushed %d file(s)%s (commit %s)' % (len(up), ', removed %d' % len(rm) if rm else '', c[:7])); return 'ok'
 
 # ---------- shared OpenCode history + skills (Phase 2): one JSON file per chat inside the synced workspace ----------
@@ -262,7 +263,7 @@ def h_read(p):
         if os.path.islink(p) or os.path.getsize(p) > BIGFILE: return None
         return open(p, encoding='utf-8').read()
     except (OSError, UnicodeError): return None
-SNAPKEEP = 3; SNAPGAP = 600
+SNAPKEEP = 2; SNAPGAP = 900      # 9.0.7 (B4): 2 snapshots per chat (was 3), at most one per 15 minutes
 def snap(p):
     """Keep the old content of a chat file before it is replaced: .oc-history/.snapshots/<chat id>/<stamp>.json, the last SNAPKEEP, at most one per SNAPGAP seconds."""
     try:
@@ -279,6 +280,11 @@ def snap(p):
 def h_write(p, txt):
     if len(txt.encode()) > BIGFILE: log('history: chat over 100 MB, not shared:', os.path.basename(p)); return False
     os.makedirs(os.path.dirname(p), exist_ok=True); t = p + '.fostmp'
+    try:                                   # 9.0.7 (B4): only the time changed = same chat = do not rewrite the file (every rewrite is a new copy in GPR history)
+        if os.path.isfile(p):
+            a = h_parse(txt, os.path.basename(p)[:-5]); b = h_parse(h_read(p) or '', os.path.basename(p)[:-5])
+            if a and b and h_hash(a) == h_hash(b): return True
+    except Exception: pass
     snap(p)
     open(t, 'w', encoding='utf-8').write(txt); os.replace(t, p); return True
 def fsha(txt): return hashlib.sha256(txt.encode()).hexdigest()
@@ -288,6 +294,47 @@ def h_dbid():
         try: s = os.stat(p); out.append('%s:%d' % (os.path.basename(p), s.st_ino))
         except OSError: pass
     return sorted(out)
+def real_ms(j):
+    """9.0.6: the REAL last-activity time of a chat (ms) from the chat file: the newest message time. `import` stamps the import time as `updated`, so info.time.updated is only a fallback."""
+    best = 0
+    def num(v): return int(v) if isinstance(v, (int, float)) and 10**11 < v < 10**14 else 0
+    try:
+        for m in (j.get('messages') or []):
+            t = (m.get('info') or {}).get('time') or {}
+            for k in ('completed', 'created'): best = max(best, num(t.get(k)))
+            for pt in (m.get('parts') or []):
+                tt = pt.get('time') if isinstance(pt, dict) else None
+                if isinstance(tt, dict):
+                    for k in ('end', 'start'): best = max(best, num(tt.get(k)))
+        if not best:
+            t = (j.get('info') or {}).get('time') or {}
+            best = max(num(t.get('updated')), num(t.get('created')))
+    except Exception: pass
+    return best
+def h_settime(sid, ms):
+    """9.0.6: write the real last-activity time back into OpenCode's own database after an import (SCHEMA CHECKED AT RUN TIME: only a `session` table with an `id` and a time_updated / updated column is touched; anything else = nothing changed, a plain log line).
+    UNVERIFIED against the real @opencode/cli database (sandbox has no network): the owner's first run shows it in sync.log."""
+    if not ms or not SIDRE.match(sid): return False
+    import sqlite3
+    done = False
+    for dbp in glob.glob(DATA + '/opencode/*.db'):
+        try:
+            c = sqlite3.connect(dbp, timeout=10)
+            try:
+                cols = [r[1] for r in c.execute('PRAGMA table_info(session)')]
+                col = next((k for k in ('time_updated', 'updated', 'time_update') if k in cols), None)
+                if not col or 'id' not in cols: continue
+                n = c.execute('UPDATE session SET %s=? WHERE id=?' % col, (int(ms), sid)).rowcount; c.commit(); done = done or n > 0
+            finally: c.close()
+        except Exception as e: log('history: time fix skipped', repr(e)[:80])
+    return done
+def h_fix_after(st, sid, path):
+    """after an import: put the real time of the chat file back; remember what the list says now"""
+    try:
+        j = h_parse(h_read(path) or '', sid)
+        ms = real_ms(j) if j else 0
+        if ms and h_settime(sid, ms): IMPORTED[sid] = ms
+    except Exception as e: log('history: time fix error', repr(e)[:80])
 def h_import(st, sid, path, replace):
     """Import a chat file. replace=True: the local chat is deleted first (v2 refuses an existing id) and put back if the import fails."""
     back = None
@@ -299,6 +346,8 @@ def h_import(st, sid, path, replace):
     rc, _ = oc_cli(st, 'import', path); now = h_list(st)
     if now and sid in now: IMPORTED[sid] = now[sid]
     ok = rc == 0 and now is not None and sid in now
+    if ok: h_fix_after(st, sid, path)
+    if ok: now = h_list(st) or now
     if back:
         if not ok and oc_cli(st, 'import', back)[0]: log('history: restore failed, copy kept at', back)
         else: os.remove(back)
@@ -428,6 +477,47 @@ def _gpr_sync(why='manual'):
     finally:
         SYNCB[0] = False
 
+
+# ---------- 9.0.7 (B2): keep GPR history small. ONE new root commit with the CURRENT tree replaces the whole history ----------
+COMPACT_AT = int(os.environ.get('OCA_COMPACT_AT', '60'))      # pushes since the last compaction (each push = one more copy of every changed chat file)
+BACKUP_BR = 'fasilos-backup'
+def compact_due():
+    try: return int(man_load().get('n') or 0) >= COMPACT_AT
+    except Exception: return False
+def compact(force=False):
+    """Safe order: backup branch -> new root commit (same tree) -> verify tree equal -> push with lease -> verify -> delete backup.
+    Never runs while a sync is running. Returns (done, text). Space on GitHub is freed only when GitHub collects the unreachable objects (its schedule, not instant)."""
+    if not gpr_on(): return False, 'GPR storage is not set up'
+    if SYNCB[0]: return False, 'compact skipped: a sync is running'
+    st = man_load()
+    if not force and int(st.get('n') or 0) < COMPACT_AT: return False, ''
+    SYNCB[0] = True
+    try:
+        gpr_init(); head, err = gpr_head()
+        if not head: return False, 'compact skipped: ' + (err[:150] or 'no branch')
+        rc, o = gpr_fetch()
+        if rc: return False, 'compact skipped: fetch failed ' + o[:150]
+        rc, old = gg('rev-parse', gref()); rc2, otree = gg('rev-parse', gref() + '^{tree}')
+        if rc or rc2: return False, 'compact skipped: no remote commit'
+        old = old.strip(); otree = otree.strip()
+        if old != head: return False, 'compact skipped: GPR moved'
+        rc, o = gg('push', 'origin', ':refs/heads/' + BACKUP_BR, timeout=120)       # a leftover backup of an earlier failed run
+        rc, o = gg('push', 'origin', '%s:refs/heads/%s' % (old, BACKUP_BR), timeout=240)
+        if rc: return False, 'compact skipped: could not write the backup branch ' + clean(o)[:150]
+        rc, c = gg('commit-tree', otree, '-m', 'FasilOS storage: history compacted')
+        if rc: return False, 'compact stopped: ' + clean(c)[:150]
+        c = c.strip(); rc, nt = gg('rev-parse', c + '^{tree}')
+        if rc or nt.strip() != otree: return False, 'compact stopped: new tree differs, nothing changed'
+        rc, o = gg('push', '--force-with-lease=refs/heads/%s:%s' % (gbr(), old), 'origin', '%s:refs/heads/%s' % (c, gbr()), timeout=300)
+        if rc: return False, 'compact stopped: push refused, old history kept (%s)' % clean(o)[:120]
+        h2, err = gpr_head()
+        if h2 != c: return False, 'compact: could not verify the push, backup branch kept (%s)' % BACKUP_BR
+        gg('update-ref', gref(), c); gg('push', 'origin', ':refs/heads/' + BACKUP_BR, timeout=120)
+        st['commit'] = c; st['n'] = 0; man_save(st)
+        return True, 'history compacted (old copies are freed by GitHub later)'
+    except Exception as e: return False, 'compact error: ' + clean(repr(e))[:150]
+    finally: SYNCB[0] = False
+
 # ---------- entry points used by the runner (src/runner/ocrun.py) ----------
 def sync_all(why='auto'):
     """Chats are exported before the sync and imported / deleted after it. Returns (ok, text)."""
@@ -438,6 +528,9 @@ def sync_all(why='auto'):
     if why != 'stop':
         try: skills_link(); hist_cycle(st)
         except Exception as e: log('history error', repr(e)[:150])
+    if why == 'stop' and ok and compact_due():
+        d, t = compact(False)
+        if t: txt = (txt + '\n' if txt else '') + t
     return ok, txt
 def restore():
     """Start of a session: bring workspace/ (with .oc-history) from GPR. Returns (ok, text). The runner imports the chats once the server is up (hist_cycle)."""
