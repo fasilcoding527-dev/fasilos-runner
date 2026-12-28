@@ -53,6 +53,7 @@ PAY = h.get('payload') or {}; ENVK = PAY.get('env') or {}
 for v in ENVK.values(): mask(v)
 IDB = h.get('id') or None            # Phase 3: the saved OpenTunnel identity (same phone address every session); None the first time
 TSK = str(h.get('ts') or ''); mask(TSK)   # 9.0.1: Tailscale key (fixed address). Arrives once, in the answer to hello.
+TSS = h.get('tss')   # 9.0.4: the saved tailscaled node-state (same Tailscale DEVICE every session -> the hostname can no longer drift)
 PIN = h['pin']; CFG = h.get('cfg') or {}; MINS = float(h.get('mins') or 350)
 SOFT = min(MINS * 60, 350 * 60)           # PLAN 2.3: stop accepting at about 5 h 50 and save (the job itself is allowed 355 min)
 PORT = int(os.environ.get('FASIL_OC_PORT', '4096')); LOCAL = 'http://127.0.0.1:%d' % PORT
@@ -192,13 +193,26 @@ def desk():
         sh('sudo -E env DISPLAY=:99 nohup openbox >/dev/null 2>&1 &'); sh('sudo -E env DISPLAY=:99 nohup xterm -geometry 120x35 >/dev/null 2>&1 &')
         sh('which firefox >/dev/null && sudo -E env DISPLAY=:99 nohup firefox --no-remote http://127.0.0.1:%d >/dev/null 2>&1 &' % PORT)
         sh('sudo systemctl start rustdesk')
-        subprocess.run(['sudo', 'rustdesk', '--password', PW], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
-        sh('sudo -E env DISPLAY=:99 nohup rustdesk >/dev/null 2>&1 &')
+        # BUGFIX 9.0.4: `--password` was being sent right after `systemctl start`, racing the
+        # service's own startup (its IPC socket isn't up yet, so the CLI call silently no-ops and
+        # the password never actually gets set -> client says "password wrong" against whatever
+        # the fresh install's default/blank password is). Wait for the service to answer with a
+        # real ID first, THEN set the password, THEN verify the set actually succeeded before
+        # trusting it; retry a few times rather than trusting one unchecked call.
         rid = ''
         for i in range(20):
             time.sleep(3); rid = (sh('sudo rustdesk --get-id', 30).stdout or '').strip().split('\n')[-1].strip()
             if re.fullmatch(r'\d{6,}', rid): break
-        if not re.fullmatch(r'\d{6,}', rid): raise RuntimeError('RustDesk gave no ID')
+        if not re.fullmatch(r'\d{6,}', rid): raise RuntimeError('RustDesk service did not come up (no ID)')
+        pw_ok = False
+        for i in range(5):
+            pr = subprocess.run(['sudo', 'rustdesk', '--password', PW], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+            time.sleep(1)
+            chk = sh('sudo rustdesk --get-id', 30)  # service still alive = the IPC call landed, not a crash
+            if pr.returncode == 0 and chk.returncode == 0: pw_ok = True; break
+            time.sleep(2)
+        if not pw_ok: raise RuntimeError('RustDesk password could not be confirmed set (%s)' % tail(pr))
+        sh('sudo -E env DISPLAY=:99 nohup rustdesk >/dev/null 2>&1 &')
         DESK['id'] = rid; say('RustDesk ready')
     except Exception as e: DESK['err'] = scrub(e)[:200]; say('RustDesk did not work:', type(e).__name__)
 DT = None
@@ -208,9 +222,31 @@ def tail(r):
     """real error text of a command: urls and secrets removed, short. Goes to the Worker only (never printed: the log is public)."""
     o = scrub(re.sub(r'https?://\S+', '<url>', (r.stderr or '') + ' ' + (r.stdout or ''))).strip().replace('\n', ' | ')
     return o[-170:]
+TS_STATE = '/var/lib/tailscale/tailscaled.state'  # the file that IS the node's identity (its machine key). Same file restored = same device = same hostname, forever.
+TS_STATE_MAX = 250000
+def ts_pack():
+    """9.0.4: read the current node-state file so it can be handed back to the Worker and restored next session."""
+    try:
+        r = subprocess.run(['sudo', 'cat', TS_STATE], capture_output=True, timeout=15)
+        if r.returncode or not r.stdout or len(r.stdout) > TS_STATE_MAX: return None
+        b64 = base64.b64encode(r.stdout).decode()
+        return b64, hashlib.sha256(b64.encode()).hexdigest()
+    except Exception: return None
+def ts_restore(b64):
+    """9.0.4: write a saved node-state file BEFORE tailscaled starts, so it boots up as the SAME device as last time instead of registering a new one."""
+    try:
+        data = base64.b64decode(b64)
+        if len(data) > TS_STATE_MAX: return False
+        subprocess.run(['sudo', 'mkdir', '-p', '/var/lib/tailscale'], capture_output=True, timeout=15)
+        p = subprocess.run(['sudo', 'tee', TS_STATE], input=data, capture_output=True, timeout=15)
+        subprocess.run(['sudo', 'chmod', '600', TS_STATE], capture_output=True, timeout=10)
+        return p.returncode == 0
+    except Exception: return False
 def tailnet():
     """9.0.1: FIXED address. The runner joins the owner's Tailscale network as `fasilos-oc` and publishes the OpenCode server there.
-    The name stays the same in every session (the node is removed at the end). UNVERIFIED on a real runner until the owner's run."""
+    9.0.4: the node-state file (the node's actual identity) is restored BEFORE tailscaled first starts and saved back AFTER a successful join, so every
+    session reconnects as the exact same Tailscale device instead of registering a new one -- this is what keeps the hostname/address fixed for good,
+    independent of whether the auth key is ephemeral and independent of whether a previous session ended cleanly. UNVERIFIED on a real runner until the owner's run."""
     global ADDR, VIA, TS_ERR
     try:
         cl = TSK.startswith('tskey-client-')   # permanent OAuth client: needs a tag; ephemeral + pre-approved are asked for in the key itself
@@ -218,6 +254,12 @@ def tailnet():
         if not shutil.which('tailscale'):
             r = subprocess.run('curl -fsSL https://tailscale.com/install.sh | sudo sh', shell=True, capture_output=True, text=True, timeout=240, stdin=subprocess.DEVNULL)
             if r.returncode: raise RuntimeError('Tailscale install failed (%s)' % tail(r))
+        subprocess.run(['sudo', 'systemctl', 'stop', 'tailscaled'], capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)  # make sure nothing has written a fresh state file yet
+        ts_restored = False
+        if TSS:
+            try:
+                if hashlib.sha256(str(TSS.get('b64')).encode()).hexdigest() == TSS.get('sha'): ts_restored = ts_restore(TSS['b64'])
+            except Exception: pass
         subprocess.run(['sudo', 'systemctl', 'start', 'tailscaled'], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
         up = None
         for i in range(10):
@@ -237,8 +279,13 @@ def tailnet():
             last = tail(r)
         if not url: raise RuntimeError('Tailscale could not publish the server (%s)' % last)
         ADDR = url; VIA = 'tailscale'; mask(ADDR)
-        if dns.split('.')[0] != 'fasilos-oc': ID['err'] = ID['err'] or 'The name fasilos-oc was still taken by an old session, so this one is %s. Remove old fasilos-oc machines in the Tailscale admin page.' % dns.split('.')[0]
-        say('fixed address ready (Tailscale)')
+        if dns.split('.')[0] != 'fasilos-oc':
+            ID['err'] = ID['err'] or ('The name fasilos-oc was still taken by an old session, so this one is %s. Remove old fasilos-oc machines in the Tailscale admin page%s.' % (dns.split('.')[0], '' if ts_restored else ' (the saved device identity could not be restored, so this run registered as a new device -- see above)'))
+        p = ts_pack()  # 9.0.4: send the (possibly just-renewed) node-state back so the NEXT session restores this exact device again
+        if p:
+            try: call({'op': 'tssave', 'b64': p[0], 'sha': p[1]}, tries=2)
+            except Exception: pass
+        say('fixed address ready (Tailscale)', '(same device restored)' if ts_restored else '(new device registered)')
     except Exception as e:
         TS_ERR = scrub(e)[:230]; say('Tailscale did not work:', type(e).__name__)
 def remote():
@@ -259,7 +306,11 @@ if not ADDR and CFG.get('remote', True): remote()
 if not ADDR and TS_ERR: ADDR_ERR = ('Fixed address (Tailscale): ' + TS_ERR + ' | ' + ADDR_ERR)[:290]
 
 # ---------- 6. ready ----------
-if DT: DT.join(420)
+# BUGFIX 9.0.4: this used to be `if DT: DT.join(420)` -- it blocked the whole session (OpenCode
+# included) from ever being reported "ready" until RustDesk finished installing (apt-get update +
+# install + the 3s*20 ID poll), up to 7 extra minutes. OpenCode's own readiness must never wait on
+# RustDesk: report OpenCode as soon as it and the tailnet/remote step are done, and report RustDesk
+# separately (op 'rdready') the moment its thread actually finishes, whenever that is.
 left = int(SOFT - (time.time() - T0))
 try: ver = subprocess.run([BIN, '--version'], capture_output=True, text=True, timeout=20).stdout.strip()[:40]
 except Exception: ver = ''
@@ -267,6 +318,12 @@ TIMES['total'] = round(time.time() - T0, 1)
 r = call({'op': 'ready', 'left': left, 't': TIMES, 'ver': ver, 'addr': ADDR, 'addrErr': ADDR_ERR, 'via': VIA, 'rdId': DESK['id'], 'rdErr': DESK['err'], 'idRestored': ID['restored'], 'idErr': ID['err'], 'port': PORT, 'restore': scrub(RES['txt'])[:300]})
 if r.get('stop'): STOP.update(now=True, why='worker')
 say('READY in', TIMES['total'], 's (server', TIMES.get('server'), 's, restore', TIMES.get('restore'), 's)')
+if DT:
+    def desk_report():
+        DT.join(420)
+        try: call({'op': 'rdready', 'rdId': DESK['id'], 'rdErr': DESK['err']}, tries=2)
+        except Exception: pass
+    threading.Thread(target=desk_report, daemon=True).start()
 
 # ---------- 7. loop: order file, autosave, final save ----------
 ORDER = {'save': 0, 'stop': False}; LAST = {'order': 0, 'hist': 0, 'push': time.time(), 'full': time.time(), 'report': 0, 'note': '', 'saved': 0}
@@ -299,7 +356,10 @@ def final(why):
         except Exception as e: err = 'final save error (%s)' % type(e).__name__
         time.sleep(0.5 if os.environ.get('FASIL_TICK') else 5)
     if VIA == 'tailscale':
-        try: subprocess.run(['sudo', 'tailscale', 'logout'], capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+        # 9.0.4: `tailscale logout` used to run here -- it signs the node's credentials out, which is exactly what threw away the
+        # restorable identity and forced the NEXT session to register as a new device (the real cause of fasilos-oc-1, -2, ...).
+        # `tailscale down` just takes the interface offline; the saved node-state (sent back above, in tailnet()) stays valid.
+        try: subprocess.run(['sudo', 'tailscale', 'down'], capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
         except Exception: pass
     if ADDR and VIA != 'tailscale' and CFG.get('id', True): id_save('end')      # the certificate may have been renewed during the session
     try:
