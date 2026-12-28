@@ -121,6 +121,8 @@ th = threading.Thread(target=start_server, daemon=True); th.start()
 tr = time.time(); RES = {'ok': True, 'txt': ''}
 if GPR.get('repo') or GPR.get('url'):
     ok, txt = ocsync.restore(); RES.update(ok=ok, txt=txt)
+    if ok and CFG.get('compact'):                      # 9.0.7: the owner tapped "Clean history" (nothing has been changed yet in this session, so nothing is lost)
+        d, t = ocsync.compact(True); RES['txt'] = (RES['txt'] + ' | ' if RES['txt'] else '') + (t or 'compact: nothing done')
 else: RES.update(ok=False, txt='GPR storage is not set up')
 th.join(75)
 if not RES['ok']: die('Your files and chats could NOT be restored from GPR storage (%s). OpenCode was not started so nothing can be overwritten.' % scrub(RES['txt'])[:160])
@@ -180,7 +182,7 @@ def id_save(why):
         if r.get('ok'): ID['sha'] = p[1]; ID['saved'] = True; say('phone address identity saved (%s)' % why)
         else: say('phone address identity NOT accepted:', r.get('why', 'unknown'))
     except Exception as e: say('phone address identity save error', type(e).__name__)
-DESK = {'id': '', 'err': ''}
+DESK = {'id': '', 'err': '', 'step': '', 'done': False}   # 9.0.6: step = the step RustDesk is on / failed at; done = thread finished (ok or not)
 # 9.0.5: ALL apt work (RustDesk thread + Tailscale installer) goes through ONE lock and retries once with a fresh index. Before, the two ran apt at the
 # same time: one `apt-get update` replaced the package lists under the other's install -> "Can't find a source to download version ..." for both.
 APT_LOCK = 'flock -w 600 /tmp/fasilos-apt.lock'
@@ -197,14 +199,18 @@ def desk():
     """9.0.1: optional RustDesk on this Linux PC (headless: Xvfb + openbox + a terminal), so the owner can reach the whole PC. Password = the OpenCode password. UNVERIFIED on a real runner."""
     def sh(c, t=120): return subprocess.run(c, shell=True, capture_output=True, text=True, timeout=t, stdin=subprocess.DEVNULL, cwd='/tmp')
     try:
+        DESK['step'] = 'download'
         rel = json.load(urllib.request.urlopen(urllib.request.Request(GH_API + '/repos/rustdesk/rustdesk/releases/latest', headers={'User-Agent': 'fasilos-oc', 'Accept': 'application/vnd.github+json', **({'Authorization': 'Bearer ' + os.environ['GH_TOKEN']} if os.environ.get('GH_TOKEN') else {})}), timeout=30))
         a = next(x for x in rel['assets'] if re.search(r'x86_64\.deb$', x['name']))
         urllib.request.urlretrieve(a['browser_download_url'], '/tmp/rustdesk.deb')
+        DESK['step'] = 'install'
         r = apt_run('sudo apt-get update -qq ' + APT_OPTS + ' && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --fix-missing ' + APT_OPTS + ' xvfb openbox xterm /tmp/rustdesk.deb', 500)
         if r.returncode: raise RuntimeError('RustDesk install failed (%s)' % tail(r))
+        DESK['step'] = 'display'
         sh('nohup Xvfb :99 -ac -screen 0 1280x800x24 >/dev/null 2>&1 &'); time.sleep(2)
         sh('sudo -E env DISPLAY=:99 nohup openbox >/dev/null 2>&1 &'); sh('sudo -E env DISPLAY=:99 nohup xterm -geometry 120x35 >/dev/null 2>&1 &')
         sh('which firefox >/dev/null && sudo -E env DISPLAY=:99 nohup firefox --no-remote http://127.0.0.1:%d >/dev/null 2>&1 &' % PORT)
+        DESK['step'] = 'service'
         sh('sudo systemctl start rustdesk')
         # BUGFIX 9.0.4: `--password` was being sent right after `systemctl start`, racing the
         # service's own startup (its IPC socket isn't up yet, so the CLI call silently no-ops and
@@ -212,12 +218,12 @@ def desk():
         # the fresh install's default/blank password is). Wait for the service to answer with a
         # real ID first, THEN set the password, THEN verify the set actually succeeded before
         # trusting it; retry a few times rather than trusting one unchecked call.
-        rid = ''
-        for i in range(20):
+        DESK['step'] = 'id'; rid = ''
+        for i in range(40):
             time.sleep(3); rid = (sh('sudo rustdesk --get-id', 30).stdout or '').strip().split('\n')[-1].strip()
             if re.fullmatch(r'\d{6,}', rid): break
         if not re.fullmatch(r'\d{6,}', rid): raise RuntimeError('RustDesk service did not come up (no ID)')
-        pw_ok = False
+        DESK['step'] = 'password'; pw_ok = False
         for i in range(5):
             pr = subprocess.run(['sudo', 'rustdesk', '--password', PW], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
             time.sleep(1)
@@ -225,9 +231,11 @@ def desk():
             if pr.returncode == 0 and chk.returncode == 0: pw_ok = True; break
             time.sleep(2)
         if not pw_ok: raise RuntimeError('RustDesk password could not be confirmed set (%s)' % tail(pr))
+        DESK['step'] = 'client'
         sh('sudo -E env DISPLAY=:99 nohup rustdesk >/dev/null 2>&1 &')
-        DESK['id'] = rid; say('RustDesk ready')
-    except Exception as e: DESK['err'] = scrub(e)[:200]; say('RustDesk did not work:', type(e).__name__)
+        DESK['id'] = rid; DESK['step'] = ''; say('RustDesk ready')
+    except Exception as e: DESK['err'] = ('[%s] ' % DESK['step'] if DESK['step'] else '') + scrub(e)[:200]; say('RustDesk did not work at step', DESK['step'] or '?', type(e).__name__)
+    finally: DESK['done'] = True
 DT = None
 if CFG.get('desk'): DT = threading.Thread(target=desk, daemon=True); DT.start()
 ADDR = ''; ADDR_ERR = ''; VIA = ''; REMOTE_T = time.time(); TS_ERR = ''
@@ -335,9 +343,10 @@ if r.get('stop'): STOP.update(now=True, why='worker')
 say('READY in', TIMES['total'], 's (server', TIMES.get('server'), 's, restore', TIMES.get('restore'), 's)')
 if DT:
     def desk_report():
-        DT.join(420)
-        try: call({'op': 'rdready', 'rdId': DESK['id'], 'rdErr': DESK['err']}, tries=2)
-        except Exception: pass
+        DT.join()   # 9.0.6: no time cap any more (it gave up silently after 420 s, so the window never learned the result). The job's own limit still ends it.
+        for i in range(4):
+            try: call({'op': 'rdready', 'rdId': DESK['id'], 'rdErr': DESK['err'], 'step': DESK['step']}, tries=3); break
+            except Exception: time.sleep(5)
     threading.Thread(target=desk_report, daemon=True).start()
 
 # ---------- 7. loop: order file, autosave, final save ----------
