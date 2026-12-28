@@ -1,0 +1,267 @@
+# FasilOS OpenCode 2 runner (Phase 2, 8.4.0; permanent phone address added in Phase 3, 8.5.0). Source of src/p40run.js (build-runner.mjs): edit THIS file, then run `node build-runner.mjs`.
+# Runs on a GitHub Actions Linux runner in the owner's PUBLIC Actions repo. Rules (PLAN H5):
+#   - no secret, no password, no file name, no chat id and no address is ever printed (this log is public). Only fixed status words and numbers.
+#   - secrets arrive ONCE over HTTPS in the answer to `hello` (single use, first minutes only) and are masked in the log at once.
+#   - the only thing that is read from the public repo at run time is the order file fasilos/oc-cmd.json (sid, save, stop).
+# Stages (each timed, sent to the Worker once inside `ready`): bin (OpenCode program), restore (workspace + chats from GPR), server, remote (phone address).
+import os, io, sys, re, json, time, hmac, base64, shutil, signal, hashlib, tarfile, tempfile, threading, subprocess, urllib.request, urllib.error
+URL = os.environ.pop('FASIL_URL').rstrip('/'); KEY = os.environ.pop('FASIL_KEY'); SID = os.environ['FASIL_SID']
+TOK = hmac.new(KEY.encode(), SID.encode(), hashlib.sha256).hexdigest(); del KEY
+T0 = time.time(); HOME = os.path.expanduser('~')
+GH_API = os.environ.get('FASIL_GH_API', 'https://api.github.com')
+TICK = float(os.environ.get('FASIL_TICK', '10'))            # seconds between loop rounds
+ORDER_EVERY = float(os.environ.get('FASIL_ORDER_EVERY', '15'))
+SAVE_EVERY = float(os.environ.get('FASIL_SAVE_EVERY', '60'))   # a changed workspace / chat is pushed after at most this long
+FULL_EVERY = float(os.environ.get('FASIL_FULL_EVERY', '300'))  # a full sync (also pulls what the Files app changed) at least this often
+HIST_EVERY = float(os.environ.get('FASIL_HIST_EVERY', '30'))   # chats are looked at this often (local command, no network)
+REPORT_EVERY = float(os.environ.get('FASIL_REPORT_EVERY', '300'))  # at most one `saved` report to the Worker per this many seconds
+SECRETS = set()
+def mask(v):
+    v = str(v or '')
+    if len(v) >= 4 and v not in SECRETS:
+        SECRETS.add(v); print('::add-mask::' + v.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'), flush=True)
+def scrub(t):
+    t = str(t)
+    for s in sorted(SECRETS, key=len, reverse=True): t = t.replace(s, '***')
+    t = re.sub(r'gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}', '***', t)
+    return t
+def say(*a): print('[fasilos]', *[scrub(x) for x in a], flush=True)
+def call(body, tries=3):
+    body = dict(body, sid=SID); last = None
+    for i in range(tries):
+        try:
+            r = urllib.request.Request(URL + '/agent/oc', data=json.dumps(body).encode(), method='POST', headers={'Authorization': 'Bearer ' + TOK, 'Content-Type': 'application/json', 'User-Agent': 'fasilos-oc'})
+            return json.load(urllib.request.urlopen(r, timeout=60))
+        except Exception as e:
+            last = e; time.sleep(min(5, 1 + i * 2) if os.environ.get('FASIL_TICK') is None else 0.2)
+    raise RuntimeError('the FasilOS Worker did not answer (%s)' % type(last).__name__)
+STOP = {'now': False, 'why': ''}
+def on_signal(n, f): STOP['now'] = True; STOP['why'] = 'cancel'
+for _s in (signal.SIGINT, signal.SIGTERM): signal.signal(_s, on_signal)
+def die(msg, code=1):
+    say('FAILED:', msg)
+    try: call({'op': 'bye', 'error': scrub(msg)[:300]}, tries=2)
+    except Exception: pass
+    sys.exit(code)
+
+# ---------- 1. hello (single use) ----------
+h = call({'op': 'hello', 'run': os.environ.get('GITHUB_RUN_ID', '')})
+if h.get('stop'): say('the Worker says: do not start (session is over)'); sys.exit(0)
+PW = h['password']; mask(PW)
+GPR = h.get('gpr') or {}; mask(GPR.get('token'))
+PAY = h.get('payload') or {}; ENVK = PAY.get('env') or {}
+for v in ENVK.values(): mask(v)
+IDB = h.get('id') or None            # Phase 3: the saved OpenTunnel identity (same phone address every session); None the first time
+PIN = h['pin']; CFG = h.get('cfg') or {}; MINS = float(h.get('mins') or 350)
+SOFT = min(MINS * 60, 350 * 60)           # PLAN 2.3: stop accepting at about 5 h 50 and save (the job itself is allowed 355 min)
+PORT = int(os.environ.get('FASIL_OC_PORT', '4096')); LOCAL = 'http://127.0.0.1:%d' % PORT
+WS = os.path.join(HOME, 'workspace'); STATE = os.path.join(HOME, '.fasilos-state'); os.makedirs(WS, exist_ok=True); os.makedirs(STATE, exist_ok=True)
+TIMES = {}
+def stage(name, t): TIMES[name] = round(time.time() - t, 1); say('stage', name, 'done in', TIMES[name], 's')
+
+# ---------- 2. the OpenCode program: cached, else ONLY the one platform tarball (about 130 MB), never the 1.1 GB npm install ----------
+def avx2():
+    try: return bool(re.search(r'(^|\s)avx2(\s|$)', open('/proc/cpuinfo').read(), re.I))
+    except OSError: return False
+def get_bin():
+    t = time.time(); ov = os.environ.get('FASIL_OC_BIN')
+    if ov: stage('bin', t); return ov
+    ver = PIN['ver']; pkg = '@opencode/cli-linux-x64' + ('' if avx2() else '-baseline')
+    root = os.path.join(HOME, '.fasilos-oc', ver + ('' if avx2() else '-baseline')); exe = os.path.join(root, 'opencode')
+    def ok():
+        try: return subprocess.run([exe, '--version'], capture_output=True, text=True, timeout=30).stdout.strip().endswith(ver)
+        except Exception: return False
+    cached = os.path.isfile(exe) and ok(); TIMES['cached'] = 1 if cached else 0
+    if not cached:
+        os.makedirs(root, exist_ok=True)
+        with tempfile.TemporaryDirectory() as d:
+            last = ''
+            for i in range(3):
+                r = subprocess.run(['npm', 'pack', '%s@%s' % (pkg, ver), '--silent', '--ignore-scripts'], cwd=d, capture_output=True, text=True, timeout=300)
+                if r.returncode == 0 and r.stdout.strip(): break
+                last = (r.stderr or r.stdout)[-200:]; time.sleep(3)
+            else: die('Could not download OpenCode %s (%s). Nothing else was installed.' % (ver, scrub(last).strip().replace('\n', ' ')))
+            tgz = os.path.join(d, r.stdout.strip().splitlines()[-1])
+            with tarfile.open(tgz) as tf:
+                m = tf.getmember('package/bin/opencode'); m.name = 'opencode'; tf.extract(m, root)
+        os.chmod(exe, 0o755)
+        if not ok(): die('The downloaded OpenCode program does not report version %s. Not started.' % ver)
+    stage('bin', t); return exe
+
+# ---------- 3. config + environment of the server ----------
+def write_config():
+    cd = os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.join(HOME, '.config'), 'opencode'); os.makedirs(cd, exist_ok=True)
+    cfg = {'$schema': 'https://opencode.ai/config.json'}; cfg['provider'] = (PAY.get('config') or {}).get('provider', {}); cfg['enabled_providers'] = (PAY.get('config') or {}).get('enabled_providers', ['opencode'])
+    with open(os.path.join(cd, 'opencode.json'), 'w') as f: json.dump(cfg, f, indent=1)    # contains {env:NAME} placeholders only, never a key
+BIN = get_bin(); write_config()
+senv = dict(os.environ, BROWSER='/bin/true', OPENCODE_SERVER_PASSWORD=PW, OPENCODE_PASSWORD=PW, **{k: str(v) for k, v in ENVK.items()})
+os.environ.update(OPENCODE_PASSWORD=PW, OCA_STATE=STATE, OCA_WS=WS, OCA_PORT=str(PORT), OCA_BIN=BIN, OCA_QUIET='1')   # the sync module reads these when it is imported
+if GPR.get('repo'): os.environ.update(GPR_REPO=GPR['repo'], GPR_TOKEN=GPR.get('token') or '', GPR_BRANCH=GPR.get('br') or 'main')
+if GPR.get('url'): os.environ['OCA_GPR_URL'] = GPR['url']        # tests only: a local bare repo
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ocsync
+
+# ---------- 4. restore (workspace + chat files) and the server, in parallel ----------
+SRV = {'p': None, 'up': False, 'err': ''}
+def start_server():
+    t = time.time()
+    try:
+        lf = open(os.path.join(STATE, 'server.log'), 'ab')
+        SRV['p'] = subprocess.Popen([BIN, 'serve', '--hostname', '127.0.0.1', '--port', str(PORT)], cwd=WS, env=senv, stdin=subprocess.DEVNULL, stdout=lf, stderr=lf, start_new_session=True)
+        for _ in range(240):
+            if SRV['p'].poll() is not None: SRV['err'] = 'the OpenCode server stopped right after it started'; return
+            if ocsync.oc_up(): SRV['up'] = True; stage('server', t); return
+            time.sleep(0.25)
+        SRV['err'] = 'the OpenCode server did not answer in 60 seconds'
+    except Exception as e: SRV['err'] = 'the OpenCode server could not start (%s)' % type(e).__name__
+th = threading.Thread(target=start_server, daemon=True); th.start()
+tr = time.time(); RES = {'ok': True, 'txt': ''}
+if GPR.get('repo') or GPR.get('url'):
+    ok, txt = ocsync.restore(); RES.update(ok=ok, txt=txt)
+else: RES.update(ok=False, txt='GPR storage is not set up')
+th.join(75)
+if not RES['ok']: die('Your files and chats could NOT be restored from GPR storage (%s). OpenCode was not started so nothing can be overwritten.' % scrub(RES['txt'])[:160])
+if not SRV['up']: die(SRV['err'] or 'the OpenCode server did not start')
+try: ocsync.hist_cycle({}, True)        # chats: import what is in workspace/.oc-history that this machine does not have yet
+except Exception as e: say('chat restore error', type(e).__name__)
+stage('restore', tr)
+
+# ---------- 5. phone address. PERMANENT since Phase 3 (8.5.0): the OpenTunnel identity of OpenCode is a small folder
+#   $XDG_DATA_HOME/opentunnel/default/ = tunnel.json, token, private-key.pem, certificate.pem, chain.pem (read from the real 2.6.7 program, docs/OC2-FACTS.md).
+#   It is restored from the Worker (encrypted there with MASTER_KEY) BEFORE `pair --remote`, and sent back after it and at the end (certificate renewal).
+#   UNVERIFIED on the real internet (`pair --remote` was never run): that the restored folder gives the same address. If it does not, the Worker says "address changed".
+#   Never printed: the files and the command output hold secrets. ----------
+OT = os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.join(HOME, '.local', 'share'), 'opentunnel')
+IDF = ('tunnel.json', 'token', 'private-key.pem', 'certificate.pem', 'chain.pem'); IDNEED = ('tunnel.json', 'token', 'private-key.pem', 'certificate.pem'); IDMAX = 20000
+ID = {'restored': False, 'sha': '', 'saved': False, 'err': ''}
+def id_pack():
+    d = os.path.join(OT, 'default')
+    if not all(os.path.isfile(os.path.join(d, f)) for f in IDNEED): return None
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w') as tf:
+        for f in IDF:
+            p = os.path.join(d, f)
+            if not os.path.isfile(p): continue
+            if os.path.getsize(p) > IDMAX: return None
+            ti = tf.gettarinfo(p, arcname='default/' + f); ti.uid = ti.gid = 0; ti.uname = ti.gname = ''; ti.mtime = 0; ti.mode = 0o600
+            with open(p, 'rb') as fh: tf.addfile(ti, fh)
+    b64 = base64.b64encode(buf.getvalue()).decode()
+    return b64, hashlib.sha256(b64.encode()).hexdigest()
+def id_unpack(b64):
+    """only the five known file names, regular files, small: nothing else is ever written"""
+    tf = tarfile.open(fileobj=io.BytesIO(base64.b64decode(b64)), mode='r'); got = {}
+    for m in tf.getmembers():
+        nm = m.name.split('/')[-1]
+        if not m.isfile() or m.name != 'default/' + nm or nm not in IDF or m.size > IDMAX: raise ValueError('unexpected entry in the saved identity')
+        got[nm] = tf.extractfile(m).read()
+    if not all(f in got for f in IDNEED): raise ValueError('the saved identity is incomplete')
+    json.loads(got['tunnel.json'])
+    d = os.path.join(OT, 'default'); shutil.rmtree(d, ignore_errors=True); os.makedirs(d, mode=0o700, exist_ok=True)
+    for nm, data in got.items():
+        fd = os.open(os.path.join(d, nm), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'wb') as fh: fh.write(data)
+    mask(got['token'].decode(errors='ignore').strip())
+def id_restore():
+    if not IDB: return False
+    try:
+        if hashlib.sha256(str(IDB.get('b64')).encode()).hexdigest() != IDB.get('sha'): raise ValueError('checksum does not match')
+        id_unpack(IDB['b64']); ID['sha'] = IDB['sha']; say('phone address identity restored'); return True
+    except Exception as e:
+        ID['err'] = 'The saved phone address could not be restored (%s). A new address will be made.' % scrub(e)[:80]; say(ID['err']); shutil.rmtree(os.path.join(OT, 'default'), ignore_errors=True); return False
+def id_save(why):
+    """send the identity back when it is new or changed (first run, renewed certificate). Never the 'pending' state."""
+    try:
+        p = id_pack()
+        if not p or p[1] == ID['sha']: return
+        r = call({'op': 'idsave', 'b64': p[0], 'sha': p[1], 'why': why}, tries=2)
+        if r.get('ok'): ID['sha'] = p[1]; ID['saved'] = True; say('phone address identity saved (%s)' % why)
+        else: say('phone address identity NOT accepted:', r.get('why', 'unknown'))
+    except Exception as e: say('phone address identity save error', type(e).__name__)
+ADDR = ''; ADDR_ERR = ''
+def remote():
+    global ADDR, ADDR_ERR
+    t = time.time()
+    if CFG.get('id', True): ID['restored'] = id_restore()
+    try:
+        r = subprocess.run([BIN, '--server', LOCAL, 'pair', '--remote', '--yes'], cwd=WS, env=senv, capture_output=True, text=True, timeout=(45 if ID['restored'] else 150), stdin=subprocess.DEVNULL)
+        m = re.search(r'https://[^\s"\'<>]+', (r.stdout or '') + '\n' + (r.stderr or ''))
+        if m: ADDR = m.group(0); mask(ADDR)
+        else: ADDR_ERR = 'OpenCode gave no remote address (exit %s)' % r.returncode
+    except Exception as e: ADDR_ERR = 'asking OpenCode for a remote address failed (%s)' % type(e).__name__
+    if ADDR and CFG.get('id', True): id_save('start')
+    stage('remote', t)
+if CFG.get('remote', True): remote()
+
+# ---------- 6. ready ----------
+left = int(SOFT - (time.time() - T0))
+try: ver = subprocess.run([BIN, '--version'], capture_output=True, text=True, timeout=20).stdout.strip()[:40]
+except Exception: ver = ''
+TIMES['total'] = round(time.time() - T0, 1)
+r = call({'op': 'ready', 'left': left, 't': TIMES, 'ver': ver, 'addr': ADDR, 'addrErr': ADDR_ERR, 'idRestored': ID['restored'], 'idErr': ID['err'], 'port': PORT, 'restore': scrub(RES['txt'])[:300]})
+if r.get('stop'): STOP.update(now=True, why='worker')
+say('READY in', TIMES['total'], 's (server', TIMES.get('server'), 's, restore', TIMES.get('restore'), 's)')
+
+# ---------- 7. loop: order file, autosave, final save ----------
+ORDER = {'save': 0, 'stop': False}; LAST = {'order': 0, 'hist': 0, 'push': time.time(), 'full': time.time(), 'report': 0, 'note': '', 'saved': 0}
+def read_order():
+    repo = os.environ.get('GITHUB_REPOSITORY'); tok = os.environ.get('GH_TOKEN')
+    if not repo or not tok: return None
+    try:
+        rq = urllib.request.Request('%s/repos/%s/contents/fasilos/oc-cmd.json?ref=%s' % (GH_API, repo, os.environ.get('GITHUB_REF_NAME', 'main')), headers={'Authorization': 'Bearer ' + tok, 'Accept': 'application/vnd.github.raw+json', 'User-Agent': 'fasilos-oc'})
+        j = json.loads(urllib.request.urlopen(rq, timeout=30).read().decode())
+        return j if j.get('sid') == SID else None
+    except Exception: return None
+def save(why):
+    """history cycle + workspace sync. Returns True when GPR is up to date."""
+    ok, txt = ocsync.sync_all(why)
+    LAST['note'] = txt[:300]; LAST['push'] = LAST['full'] = time.time()
+    if re.search(r'pushed \d+ file', txt): LAST['saved'] = int(time.time())
+    return ok
+def report(force=False):
+    if LAST['saved'] and (force or time.time() - LAST['report'] > REPORT_EVERY) and LAST['saved'] > LAST['report']:
+        try: call({'op': 'saved', 'at': LAST['saved'], 'note': scrub(LAST['note'])}, tries=1); LAST['report'] = time.time()
+        except Exception: pass
+def final(why):
+    say('final save (%s)' % why)
+    err = ''
+    for i in range(3):
+        try:
+            ocsync.export_all()
+            if save('stop'): err = ''; break
+            err = 'GPR storage did not accept the last save'
+        except Exception as e: err = 'final save error (%s)' % type(e).__name__
+        time.sleep(0.5 if os.environ.get('FASIL_TICK') else 5)
+    if ADDR and CFG.get('id', True): id_save('end')      # the certificate may have been renewed during the session
+    try:
+        if SRV['p'] and SRV['p'].poll() is None: os.killpg(SRV['p'].pid, signal.SIGTERM)
+    except Exception: pass
+    return err
+why = ''
+while True:
+    now = time.time()
+    if STOP['now']: why = STOP['why'] or 'stop'; break
+    if now - T0 >= SOFT: why = 'time'; break
+    if SRV['p'].poll() is not None: why = 'server'; break
+    if now - LAST['order'] >= ORDER_EVERY:
+        LAST['order'] = now; o = read_order()
+        if o:
+            if o.get('stop'): why = 'stop'; break
+            if int(o.get('save') or 0) > ORDER['save']:
+                ORDER['save'] = int(o['save']); save('auto'); report(True)
+    if now - LAST['hist'] >= HIST_EVERY:
+        LAST['hist'] = now
+        try: ocsync.hist_cycle({})
+        except Exception as e: say('chat sync error', type(e).__name__)
+    try: d = ocsync.dirty()
+    except Exception: d = None
+    if (d and now - LAST['push'] >= SAVE_EVERY) or now - LAST['full'] >= FULL_EVERY:
+        try: save('auto')
+        except Exception as e: say('save error', type(e).__name__)
+        report()
+    time.sleep(TICK)
+err = final(why) if why != 'server' else final('server stopped')
+if why == 'server': err = err or 'the OpenCode server stopped by itself'
+report(True)
+try: call({'op': 'bye', 'why': why, 'error': scrub(err)[:300], 'note': scrub(LAST['note'])[:300]}, tries=3)
+except Exception: pass
+say('bye', why)
