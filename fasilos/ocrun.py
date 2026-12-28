@@ -23,7 +23,7 @@ def mask(v):
 def scrub(t):
     t = str(t)
     for s in sorted(SECRETS, key=len, reverse=True): t = t.replace(s, '***')
-    t = re.sub(r'gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}', '***', t)
+    t = re.sub(r'tskey-[A-Za-z0-9_?=&-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}', '***', t)
     return t
 def say(*a): print('[fasilos]', *[scrub(x) for x in a], flush=True)
 def call(body, tries=3):
@@ -52,6 +52,7 @@ GPR = h.get('gpr') or {}; mask(GPR.get('token'))
 PAY = h.get('payload') or {}; ENVK = PAY.get('env') or {}
 for v in ENVK.values(): mask(v)
 IDB = h.get('id') or None            # Phase 3: the saved OpenTunnel identity (same phone address every session); None the first time
+TSK = str(h.get('ts') or ''); mask(TSK)   # 9.0.1: Tailscale key (fixed address). Arrives once, in the answer to hello.
 PIN = h['pin']; CFG = h.get('cfg') or {}; MINS = float(h.get('mins') or 350)
 SOFT = min(MINS * 60, 350 * 60)           # PLAN 2.3: stop accepting at about 5 h 50 and save (the job itself is allowed 355 min)
 PORT = int(os.environ.get('FASIL_OC_PORT', '4096')); LOCAL = 'http://127.0.0.1:%d' % PORT
@@ -177,27 +178,93 @@ def id_save(why):
         if r.get('ok'): ID['sha'] = p[1]; ID['saved'] = True; say('phone address identity saved (%s)' % why)
         else: say('phone address identity NOT accepted:', r.get('why', 'unknown'))
     except Exception as e: say('phone address identity save error', type(e).__name__)
-ADDR = ''; ADDR_ERR = ''
+DESK = {'id': '', 'err': ''}
+def desk():
+    """9.0.1: optional RustDesk on this Linux PC (headless: Xvfb + openbox + a terminal), so the owner can reach the whole PC. Password = the OpenCode password. UNVERIFIED on a real runner."""
+    def sh(c, t=120): return subprocess.run(c, shell=True, capture_output=True, text=True, timeout=t, stdin=subprocess.DEVNULL, cwd='/tmp')
+    try:
+        rel = json.load(urllib.request.urlopen(urllib.request.Request(GH_API + '/repos/rustdesk/rustdesk/releases/latest', headers={'User-Agent': 'fasilos-oc', 'Accept': 'application/vnd.github+json', **({'Authorization': 'Bearer ' + os.environ['GH_TOKEN']} if os.environ.get('GH_TOKEN') else {})}), timeout=30))
+        a = next(x for x in rel['assets'] if re.search(r'x86_64\.deb$', x['name']))
+        urllib.request.urlretrieve(a['browser_download_url'], '/tmp/rustdesk.deb')
+        r = sh('sudo apt-get update -qq; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xvfb openbox xterm /tmp/rustdesk.deb', 400)
+        if r.returncode: raise RuntimeError('RustDesk install failed (%s)' % tail(r))
+        sh('nohup Xvfb :99 -ac -screen 0 1280x800x24 >/dev/null 2>&1 &'); time.sleep(2)
+        sh('sudo -E env DISPLAY=:99 nohup openbox >/dev/null 2>&1 &'); sh('sudo -E env DISPLAY=:99 nohup xterm -geometry 120x35 >/dev/null 2>&1 &')
+        sh('which firefox >/dev/null && sudo -E env DISPLAY=:99 nohup firefox --no-remote http://127.0.0.1:%d >/dev/null 2>&1 &' % PORT)
+        sh('sudo systemctl start rustdesk')
+        subprocess.run(['sudo', 'rustdesk', '--password', PW], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        sh('sudo -E env DISPLAY=:99 nohup rustdesk >/dev/null 2>&1 &')
+        rid = ''
+        for i in range(20):
+            time.sleep(3); rid = (sh('sudo rustdesk --get-id', 30).stdout or '').strip().split('\n')[-1].strip()
+            if re.fullmatch(r'\d{6,}', rid): break
+        if not re.fullmatch(r'\d{6,}', rid): raise RuntimeError('RustDesk gave no ID')
+        DESK['id'] = rid; say('RustDesk ready')
+    except Exception as e: DESK['err'] = scrub(e)[:200]; say('RustDesk did not work:', type(e).__name__)
+DT = None
+if CFG.get('desk'): DT = threading.Thread(target=desk, daemon=True); DT.start()
+ADDR = ''; ADDR_ERR = ''; VIA = ''; REMOTE_T = time.time(); TS_ERR = ''
+def tail(r):
+    """real error text of a command: urls and secrets removed, short. Goes to the Worker only (never printed: the log is public)."""
+    o = scrub(re.sub(r'https?://\S+', '<url>', (r.stderr or '') + ' ' + (r.stdout or ''))).strip().replace('\n', ' | ')
+    return o[-170:]
+def tailnet():
+    """9.0.1: FIXED address. The runner joins the owner's Tailscale network as `fasilos-oc` and publishes the OpenCode server there.
+    The name stays the same in every session (the node is removed at the end). UNVERIFIED on a real runner until the owner's run."""
+    global ADDR, VIA, TS_ERR
+    try:
+        cl = TSK.startswith('tskey-client-')   # permanent OAuth client: needs a tag; ephemeral + pre-approved are asked for in the key itself
+        env = dict(os.environ, TSK=TSK + ('?ephemeral=true&preauthorized=true' if cl and '?' not in TSK else ''))
+        if not shutil.which('tailscale'):
+            r = subprocess.run('curl -fsSL https://tailscale.com/install.sh | sudo sh', shell=True, capture_output=True, text=True, timeout=240, stdin=subprocess.DEVNULL)
+            if r.returncode: raise RuntimeError('Tailscale install failed (%s)' % tail(r))
+        subprocess.run(['sudo', 'systemctl', 'start', 'tailscaled'], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+        up = None
+        for i in range(10):
+            up = subprocess.run(['sudo', 'tailscale', 'version'], capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+            if up.returncode == 0 and 'daemon' not in (up.stderr or '').lower(): break
+            if i == 3: subprocess.Popen('sudo nohup tailscaled >/dev/null 2>&1 &', shell=True)
+            time.sleep(2)
+        r = subprocess.run('sudo -E tailscale up --auth-key="$TSK" --hostname=fasilos-oc ' + ('--advertise-tags=tag:fasilos-oc ' if cl else '') + '--accept-dns=false --accept-routes=false --timeout=60s', shell=True, env=env, capture_output=True, text=True, timeout=90, stdin=subprocess.DEVNULL)
+        if r.returncode: raise RuntimeError('Tailscale could not join (%s)' % tail(r))
+        j = json.loads(subprocess.run(['sudo', 'tailscale', 'status', '--json'], capture_output=True, text=True, timeout=30).stdout or '{}')
+        dns = str((j.get('Self') or {}).get('DNSName') or '').rstrip('.')
+        if not dns: raise RuntimeError('Tailscale joined but gave no name')
+        url = ''
+        for flag, scheme in (('--https=443', 'https'), ('--http=80', 'http')):
+            r = subprocess.run(['sudo', 'tailscale', 'serve', '--bg', flag, 'http://127.0.0.1:%d' % PORT], capture_output=True, text=True, timeout=25, stdin=subprocess.DEVNULL)
+            if r.returncode == 0 and 'enable' not in ((r.stdout or '') + (r.stderr or '')).lower(): url = '%s://%s/' % (scheme, dns); break
+            last = tail(r)
+        if not url: raise RuntimeError('Tailscale could not publish the server (%s)' % last)
+        ADDR = url; VIA = 'tailscale'; mask(ADDR)
+        if dns.split('.')[0] != 'fasilos-oc': ID['err'] = ID['err'] or 'The name fasilos-oc was still taken by an old session, so this one is %s. Remove old fasilos-oc machines in the Tailscale admin page.' % dns.split('.')[0]
+        say('fixed address ready (Tailscale)')
+    except Exception as e:
+        TS_ERR = scrub(e)[:230]; say('Tailscale did not work:', type(e).__name__)
 def remote():
     global ADDR, ADDR_ERR
-    t = time.time()
+    t = REMOTE_T
     if CFG.get('id', True): ID['restored'] = id_restore()
     try:
         r = subprocess.run([BIN, '--server', LOCAL, 'pair', '--remote', '--yes'], cwd=WS, env=senv, capture_output=True, text=True, timeout=(45 if ID['restored'] else 150), stdin=subprocess.DEVNULL)
         m = re.search(r'https://[^\s"\'<>]+', (r.stdout or '') + '\n' + (r.stderr or ''))
         if m: ADDR = m.group(0); mask(ADDR)
-        else: ADDR_ERR = 'OpenCode gave no remote address (exit %s)' % r.returncode
+        else: ADDR_ERR = 'OpenCode gave no remote address (exit %s): %s' % (r.returncode, tail(r))
     except Exception as e: ADDR_ERR = 'asking OpenCode for a remote address failed (%s)' % type(e).__name__
     if ADDR and CFG.get('id', True): id_save('start')
     stage('remote', t)
-if CFG.get('remote', True): remote()
+if TSK:
+    tailnet(); stage('remote', REMOTE_T)
+if not ADDR and CFG.get('remote', True): remote()
+if not ADDR and TS_ERR: ADDR_ERR = ('Fixed address (Tailscale): ' + TS_ERR + ' | ' + ADDR_ERR)[:290]
 
 # ---------- 6. ready ----------
+if DT: DT.join(420)
 left = int(SOFT - (time.time() - T0))
 try: ver = subprocess.run([BIN, '--version'], capture_output=True, text=True, timeout=20).stdout.strip()[:40]
 except Exception: ver = ''
 TIMES['total'] = round(time.time() - T0, 1)
-r = call({'op': 'ready', 'left': left, 't': TIMES, 'ver': ver, 'addr': ADDR, 'addrErr': ADDR_ERR, 'idRestored': ID['restored'], 'idErr': ID['err'], 'port': PORT, 'restore': scrub(RES['txt'])[:300]})
+r = call({'op': 'ready', 'left': left, 't': TIMES, 'ver': ver, 'addr': ADDR, 'addrErr': ADDR_ERR, 'via': VIA, 'rdId': DESK['id'], 'rdErr': DESK['err'], 'idRestored': ID['restored'], 'idErr': ID['err'], 'port': PORT, 'restore': scrub(RES['txt'])[:300]})
 if r.get('stop'): STOP.update(now=True, why='worker')
 say('READY in', TIMES['total'], 's (server', TIMES.get('server'), 's, restore', TIMES.get('restore'), 's)')
 
@@ -231,7 +298,10 @@ def final(why):
             err = 'GPR storage did not accept the last save'
         except Exception as e: err = 'final save error (%s)' % type(e).__name__
         time.sleep(0.5 if os.environ.get('FASIL_TICK') else 5)
-    if ADDR and CFG.get('id', True): id_save('end')      # the certificate may have been renewed during the session
+    if VIA == 'tailscale':
+        try: subprocess.run(['sudo', 'tailscale', 'logout'], capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+        except Exception: pass
+    if ADDR and VIA != 'tailscale' and CFG.get('id', True): id_save('end')      # the certificate may have been renewed during the session
     try:
         if SRV['p'] and SRV['p'].poll() is None: os.killpg(SRV['p'].pid, signal.SIGTERM)
     except Exception: pass
