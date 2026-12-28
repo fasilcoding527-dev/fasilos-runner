@@ -4,6 +4,7 @@
 #   - secrets arrive ONCE over HTTPS in the answer to `hello` (single use, first minutes only) and are masked in the log at once.
 #   - the only thing that is read from the public repo at run time is the order file fasilos/oc-cmd.json (sid, save, stop).
 # Stages (each timed, sent to the Worker once inside `ready`): bin (OpenCode program), restore (workspace + chats from GPR), server, remote (phone address).
+import shlex
 import os, io, sys, re, json, time, hmac, base64, shutil, signal, hashlib, tarfile, tempfile, threading, subprocess, urllib.request, urllib.error
 URL = os.environ.pop('FASIL_URL').rstrip('/'); KEY = os.environ.pop('FASIL_KEY'); SID = os.environ['FASIL_SID']
 TOK = hmac.new(KEY.encode(), SID.encode(), hashlib.sha256).hexdigest(); del KEY
@@ -180,6 +181,18 @@ def id_save(why):
         else: say('phone address identity NOT accepted:', r.get('why', 'unknown'))
     except Exception as e: say('phone address identity save error', type(e).__name__)
 DESK = {'id': '', 'err': ''}
+# 9.0.5: ALL apt work (RustDesk thread + Tailscale installer) goes through ONE lock and retries once with a fresh index. Before, the two ran apt at the
+# same time: one `apt-get update` replaced the package lists under the other's install -> "Can't find a source to download version ..." for both.
+APT_LOCK = 'flock -w 600 /tmp/fasilos-apt.lock'
+def apt_run(inner, t=420):
+    """run `inner` (a shell snippet that may call apt) under the shared lock; on failure refresh the index and try once more"""
+    cmd = APT_LOCK + ' sh -c ' + shlex.quote(inner)
+    r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=t, stdin=subprocess.DEVNULL, cwd='/tmp')
+    if r.returncode:
+        subprocess.run(APT_LOCK + ' sh -c ' + shlex.quote('sudo rm -rf /var/lib/apt/lists/*; sudo apt-get update -qq'), shell=True, capture_output=True, text=True, timeout=240, stdin=subprocess.DEVNULL, cwd='/tmp')
+        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=t, stdin=subprocess.DEVNULL, cwd='/tmp')
+    return r
+APT_OPTS = '-o DPkg::Lock::Timeout=300 -o Acquire::Retries=3'
 def desk():
     """9.0.1: optional RustDesk on this Linux PC (headless: Xvfb + openbox + a terminal), so the owner can reach the whole PC. Password = the OpenCode password. UNVERIFIED on a real runner."""
     def sh(c, t=120): return subprocess.run(c, shell=True, capture_output=True, text=True, timeout=t, stdin=subprocess.DEVNULL, cwd='/tmp')
@@ -187,7 +200,7 @@ def desk():
         rel = json.load(urllib.request.urlopen(urllib.request.Request(GH_API + '/repos/rustdesk/rustdesk/releases/latest', headers={'User-Agent': 'fasilos-oc', 'Accept': 'application/vnd.github+json', **({'Authorization': 'Bearer ' + os.environ['GH_TOKEN']} if os.environ.get('GH_TOKEN') else {})}), timeout=30))
         a = next(x for x in rel['assets'] if re.search(r'x86_64\.deb$', x['name']))
         urllib.request.urlretrieve(a['browser_download_url'], '/tmp/rustdesk.deb')
-        r = sh('sudo apt-get update -qq; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xvfb openbox xterm /tmp/rustdesk.deb', 400)
+        r = apt_run('sudo apt-get update -qq ' + APT_OPTS + ' && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --fix-missing ' + APT_OPTS + ' xvfb openbox xterm /tmp/rustdesk.deb', 500)
         if r.returncode: raise RuntimeError('RustDesk install failed (%s)' % tail(r))
         sh('nohup Xvfb :99 -ac -screen 0 1280x800x24 >/dev/null 2>&1 &'); time.sleep(2)
         sh('sudo -E env DISPLAY=:99 nohup openbox >/dev/null 2>&1 &'); sh('sudo -E env DISPLAY=:99 nohup xterm -geometry 120x35 >/dev/null 2>&1 &')
@@ -220,8 +233,10 @@ if CFG.get('desk'): DT = threading.Thread(target=desk, daemon=True); DT.start()
 ADDR = ''; ADDR_ERR = ''; VIA = ''; REMOTE_T = time.time(); TS_ERR = ''
 def tail(r):
     """real error text of a command: urls and secrets removed, short. Goes to the Worker only (never printed: the log is public)."""
-    o = scrub(re.sub(r'https?://\S+', '<url>', (r.stderr or '') + ' ' + (r.stdout or ''))).strip().replace('\n', ' | ')
-    return o[-170:]
+    raw = scrub(re.sub(r'https?://\S+', '<url>', (r.stderr or '') + '\n' + (r.stdout or '')))
+    errs = [l.strip() for l in raw.split('\n') if re.search(r'(^E:|error|failed|cannot|can.t|unable|denied|not found|lock)', l, re.I)]   # 9.0.5: the real error, not the last apt chatter
+    o = ' | '.join(errs[:4]) if errs else raw.strip().replace('\n', ' | ')
+    return o[:230] if errs else o[-170:]
 TS_STATE = '/var/lib/tailscale/tailscaled.state'  # the file that IS the node's identity (its machine key). Same file restored = same device = same hostname, forever.
 TS_STATE_MAX = 250000
 def ts_pack():
@@ -252,7 +267,7 @@ def tailnet():
         cl = TSK.startswith('tskey-client-')   # permanent OAuth client: needs a tag; ephemeral + pre-approved are asked for in the key itself
         env = dict(os.environ, TSK=TSK + ('?ephemeral=true&preauthorized=true' if cl and '?' not in TSK else ''))
         if not shutil.which('tailscale'):
-            r = subprocess.run('curl -fsSL https://tailscale.com/install.sh | sudo sh', shell=True, capture_output=True, text=True, timeout=240, stdin=subprocess.DEVNULL)
+            r = apt_run('curl -fsSL https://tailscale.com/install.sh | sudo sh', 400)
             if r.returncode: raise RuntimeError('Tailscale install failed (%s)' % tail(r))
         subprocess.run(['sudo', 'systemctl', 'stop', 'tailscaled'], capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)  # make sure nothing has written a fresh state file yet
         ts_restored = False
