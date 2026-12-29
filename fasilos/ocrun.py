@@ -212,27 +212,26 @@ def desk():
         sh('which firefox >/dev/null && sudo -E env DISPLAY=:99 nohup firefox --no-remote http://127.0.0.1:%d >/dev/null 2>&1 &' % PORT)
         DESK['step'] = 'service'
         sh('sudo systemctl start rustdesk')
-        # BUGFIX 9.0.4: `--password` was being sent right after `systemctl start`, racing the
-        # service's own startup (its IPC socket isn't up yet, so the CLI call silently no-ops and
-        # the password never actually gets set -> client says "password wrong" against whatever
-        # the fresh install's default/blank password is). Wait for the service to answer with a
-        # real ID first, THEN set the password, THEN verify the set actually succeeded before
-        # trusting it; retry a few times rather than trusting one unchecked call.
         DESK['step'] = 'id'; rid = ''
         for i in range(40):
             time.sleep(3); rid = (sh('sudo rustdesk --get-id', 30).stdout or '').strip().split('\n')[-1].strip()
             if re.fullmatch(r'\d{6,}', rid): break
         if not re.fullmatch(r'\d{6,}', rid): raise RuntimeError('RustDesk service did not come up (no ID)')
-        DESK['step'] = 'password'; pw_ok = False
-        for i in range(5):
-            pr = subprocess.run(['sudo', 'rustdesk', '--password', PW], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
-            time.sleep(1)
-            chk = sh('sudo rustdesk --get-id', 30)  # service still alive = the IPC call landed, not a crash
-            if pr.returncode == 0 and chk.returncode == 0: pw_ok = True; break
-            time.sleep(2)
-        if not pw_ok: raise RuntimeError('RustDesk password could not be confirmed set (%s)' % tail(pr))
+        def set_pw():
+            # 9.1.1: RustDesk exits 0 even when it refuses; only the text "Done!" means the password was stored.
+            for i in range(5):
+                pr = subprocess.run(['sudo', '-H', 'rustdesk', '--password', PW], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+                if pr.returncode == 0 and re.search(r'(?im)^Done!?\s*$', pr.stdout or ''): return
+                time.sleep(3)
+            raise RuntimeError('RustDesk did not accept the password (%s)' % tail(pr))
+        def set_opts():
+            for k, v in (('verification-method', 'use-permanent-password'), ('approve-mode', 'password')):
+                sh('sudo -H rustdesk --option %s %s' % (k, v), 30)
+        DESK['step'] = 'password'; set_opts(); set_pw()
         DESK['step'] = 'client'
-        sh('sudo -E env DISPLAY=:99 nohup rustdesk >/dev/null 2>&1 &')
+        # 9.1.1: -H (not -E): the screen client must use the SAME root config as the service. With -E it kept HOME=/home/runner, a second config with no password.
+        sh('sudo -H env DISPLAY=:99 nohup rustdesk >/dev/null 2>&1 &'); time.sleep(5)
+        DESK['step'] = 'password'; set_opts(); set_pw()
         DESK['id'] = rid; DESK['step'] = ''; say('RustDesk ready')
     except Exception as e: DESK['err'] = ('[%s] ' % DESK['step'] if DESK['step'] else '') + scrub(e)[:200]; say('RustDesk did not work at step', DESK['step'] or '?', type(e).__name__)
     finally: DESK['done'] = True
@@ -248,20 +247,21 @@ def tail(r):
 TS_STATE = '/var/lib/tailscale/tailscaled.state'  # the file that IS the node's identity (its machine key). Same file restored = same device = same hostname, forever.
 TS_STATE_MAX = 250000
 def ts_pack():
-    """9.0.4: read the current node-state file so it can be handed back to the Worker and restored next session."""
+    """Node state + HTTPS certificates (9.1.1), so a new session does not ask for a new certificate (weekly limit for one name)."""
     try:
-        r = subprocess.run(['sudo', 'cat', TS_STATE], capture_output=True, timeout=15)
+        r = subprocess.run("sudo sh -c 'cd /var/lib/tailscale && tar -czf - tailscaled.state $(test -d certs && echo certs)'", shell=True, capture_output=True, timeout=20)
         if r.returncode or not r.stdout or len(r.stdout) > TS_STATE_MAX: return None
         b64 = base64.b64encode(r.stdout).decode()
         return b64, hashlib.sha256(b64.encode()).hexdigest()
     except Exception: return None
 def ts_restore(b64):
-    """9.0.4: write a saved node-state file BEFORE tailscaled starts, so it boots up as the SAME device as last time instead of registering a new one."""
+    """Write the saved identity BEFORE tailscaled starts. Accepts the new archive and the old plain state file."""
     try:
         data = base64.b64decode(b64)
         if len(data) > TS_STATE_MAX: return False
         subprocess.run(['sudo', 'mkdir', '-p', '/var/lib/tailscale'], capture_output=True, timeout=15)
-        p = subprocess.run(['sudo', 'tee', TS_STATE], input=data, capture_output=True, timeout=15)
+        cmd = ['sudo', 'tar', '-xzf', '-', '-C', '/var/lib/tailscale'] if data[:2] == b'\x1f\x8b' else ['sudo', 'tee', TS_STATE]
+        p = subprocess.run(cmd, input=data, capture_output=True, timeout=15)
         subprocess.run(['sudo', 'chmod', '600', TS_STATE], capture_output=True, timeout=10)
         return p.returncode == 0
     except Exception: return False
@@ -295,11 +295,24 @@ def tailnet():
         j = json.loads(subprocess.run(['sudo', 'tailscale', 'status', '--json'], capture_output=True, text=True, timeout=30).stdout or '{}')
         dns = str((j.get('Self') or {}).get('DNSName') or '').rstrip('.')
         if not dns: raise RuntimeError('Tailscale joined but gave no name')
-        url = ''
-        for flag, scheme in (('--https=443', 'https'), ('--http=80', 'http')):
-            r = subprocess.run(['sudo', 'tailscale', 'serve', '--bg', flag, 'http://127.0.0.1:%d' % PORT], capture_output=True, text=True, timeout=25, stdin=subprocess.DEVNULL)
-            if r.returncode == 0 and 'enable' not in ((r.stdout or '') + (r.stderr or '')).lower(): url = '%s://%s/' % (scheme, dns); break
-            last = tail(r)
+        url = ''; last = ''
+        def ts(args, t=30):
+            try: return subprocess.run(['sudo', 'tailscale'] + args, capture_output=True, text=True, timeout=t, stdin=subprocess.DEVNULL)
+            except subprocess.TimeoutExpired: return subprocess.CompletedProcess(args, 124, '', 'timed out')
+        ts(['serve', 'reset'])   # drop rules restored with the old state
+        c = ts(['cert', '--cert-file', '/tmp/ts.crt', '--key-file', '/tmp/ts.key', dns], 100)
+        if c.returncode == 0:
+            r = ts(['serve', '--bg', '--https=443', 'http://127.0.0.1:%d' % PORT])
+            if r.returncode == 0: url = 'https://%s/' % dns
+            else: last = tail(r)
+        else: last = tail(c)
+        if not url:   # no certificate: plain TCP forward on the private tailnet address (the tailnet itself is encrypted)
+            ip = next((x for x in ((j.get('Self') or {}).get('TailscaleIPs') or []) if '.' in x), '')
+            r = ts(['serve', '--bg', '--tcp=%d' % PORT, 'tcp://127.0.0.1:%d' % PORT])
+            if ip and r.returncode == 0:
+                url = 'http://%s:%d/' % (ip, PORT); ID['err'] = ('HTTPS certificate not available (%s). Using the backup address.' % scrub(last))[:250]
+            else: last = tail(r)
+        subprocess.run(['sudo', 'rm', '-f', '/tmp/ts.crt', '/tmp/ts.key'], capture_output=True, timeout=10)
         if not url: raise RuntimeError('Tailscale could not publish the server (%s)' % last)
         ADDR = url; VIA = 'tailscale'; mask(ADDR)
         if dns.split('.')[0] != 'fasilos-oc':
