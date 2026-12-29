@@ -227,6 +227,16 @@ def desk():
         def set_opts():
             for k, v in (('verification-method', 'use-permanent-password'), ('approve-mode', 'password')):
                 sh('sudo -H rustdesk --option %s %s' % (k, v), 30)
+        # 9.1.2: same order as the working Windows setup: the `--server` worker must be running BEFORE the password is set.
+        # With no desktop login the Linux service never starts it, so it is started here.
+        DESK['step'] = 'worker'
+        sh('sudo -H env DISPLAY=:99 nohup rustdesk --server >/tmp/rd-server.log 2>&1 &')
+        for i in range(20):
+            time.sleep(2)
+            if sh("pgrep -f 'rustdesk --server'", 10).returncode == 0: break
+        else: raise RuntimeError('RustDesk worker did not start')
+        time.sleep(5)
+        sh('sudo -H rustdesk --option stop-service N', 30)
         DESK['step'] = 'password'; set_opts(); set_pw()
         DESK['step'] = 'client'
         # 9.1.1: -H (not -E): the screen client must use the SAME root config as the service. With -E it kept HOME=/home/runner, a second config with no password.
