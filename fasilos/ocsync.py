@@ -299,13 +299,16 @@ def real_ms(j):
     best = 0
     def num(v): return int(v) if isinstance(v, (int, float)) and 10**11 < v < 10**14 else 0
     try:
-        for m in (j.get('messages') or []):
-            t = (m.get('info') or {}).get('time') or {}
-            for k in ('completed', 'created'): best = max(best, num(t.get(k)))
-            for pt in (m.get('parts') or []):
-                tt = pt.get('time') if isinstance(pt, dict) else None
-                if isinstance(tt, dict):
-                    for k in ('end', 'start'): best = max(best, num(tt.get(k)))
+        def walk(o):   # 9.1.2: any message shape: every `time` object below the chat header
+            nonlocal best
+            if isinstance(o, dict):
+                t = o.get('time')
+                if isinstance(t, dict):
+                    for k in ('completed', 'created', 'end', 'start'): best = max(best, num(t.get(k)))
+                for v in o.values(): walk(v)
+            elif isinstance(o, list):
+                for v in o: walk(v)
+        walk({k: v for k, v in j.items() if k != 'info'})
         if not best:
             t = (j.get('info') or {}).get('time') or {}
             best = max(num(t.get('updated')), num(t.get('created')))
@@ -321,10 +324,11 @@ def h_settime(sid, ms):
         try:
             c = sqlite3.connect(dbp, timeout=10)
             try:
-                cols = [r[1] for r in c.execute('PRAGMA table_info(session)')]
-                col = next((k for k in ('time_updated', 'updated', 'time_update') if k in cols), None)
-                if not col or 'id' not in cols: continue
-                n = c.execute('UPDATE session SET %s=? WHERE id=?' % col, (int(ms), sid)).rowcount; c.commit(); done = done or n > 0
+                for tb in [r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%session%'")]:   # 9.1.2: table name differs by version
+                    cols = [r[1] for r in c.execute('PRAGMA table_info("%s")' % tb)]
+                    col = next((k for k in ('time_updated', 'updated', 'time_update') if k in cols), None)
+                    if not col or 'id' not in cols: continue
+                    n = c.execute('UPDATE "%s" SET %s=? WHERE id=?' % (tb, col), (int(ms), sid)).rowcount; c.commit(); done = done or n > 0
             finally: c.close()
         except Exception as e: log('history: time fix skipped', repr(e)[:80])
     return done
